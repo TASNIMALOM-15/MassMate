@@ -1,0 +1,678 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function userPath(id) { return /databases/$(db)/documents/users/$(id); }
+    function me() { return get(userPath(request.auth.uid)).data; }
+    // old single-mess data (root collections) is only for users without a messId
+    function legacy() { return !('messId' in me()) || me().messId == ''; }
+    function active() {
+      return signedIn() && exists(userPath(request.auth.uid)) && me().status == 'active' && legacy();
+    }
+    function mgrOf(m) {
+      return signedIn() && exists(userPath(request.auth.uid)) && me().status == 'active' && m != ''
+        && me().get('messId', '') == m && me().roles.hasAny(['controller','meal_manager','market_manager']);
+    }
+    function hasRole(r) { return active() && r in me().roles; }
+    function isController() { return hasRole('controller'); }
+    function validText(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 60
+        && d.phone is string && d.phone.size() <= 20
+        && d.room is string && d.room.size() <= 20;
+    }
+
+    match /users/{userId} {
+      allow read: if signedIn() && (request.auth.uid == userId || isController()
+        || isMealManager() || hasRole('market_manager') || mgrOf(resource.data.get('messId', '')));
+
+      allow create: if signedIn() && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(
+             ['name','email','phone','room','status','roles','createdAt','updatedAt','createdBy','contactEmail'])
+        && validText(request.resource.data)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.status == 'pending'
+        && request.resource.data.roles == ['student']
+        && request.resource.data.createdBy == userId
+        && request.resource.data.createdAt == request.time;
+
+      // own contact details only
+      allow update: if signedIn() && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['name','phone','room','updatedAt','contactEmail'])
+        && validText(request.resource.data)
+        && request.resource.data.updatedAt == request.time;
+
+      // controller: status and roles, always with a new audit log in the same batch
+      allow update: if isController()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status','roles','updatedAt','lastAuditId'])
+        && request.resource.data.status in ['pending','active','inactive']
+        && request.resource.data.roles is list
+        && request.resource.data.roles.hasOnly(['student','meal_manager','market_manager','controller'])
+        && request.resource.data.updatedAt == request.time
+        && (request.auth.uid != userId || (request.resource.data.status == 'active'
+             && 'controller' in request.resource.data.roles))
+        && !exists(/databases/$(db)/documents/audit_logs/$(request.resource.data.lastAuditId))
+        && getAfter(/databases/$(db)/documents/audit_logs/$(request.resource.data.lastAuditId)).data.targetId == userId;
+
+      // controller of a mess manages members of that mess
+      allow update: if signedIn() && exists(userPath(request.auth.uid)) && me().status == 'active'
+        && 'controller' in me().roles && me().get('messId', '') != ''
+        && me().messId == resource.data.get('messId', '')
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status','roles','updatedAt','lastAuditId'])
+        && request.resource.data.status in ['pending','active','inactive']
+        && request.resource.data.roles is list
+        && request.resource.data.roles.hasOnly(['student','meal_manager','market_manager','controller'])
+        && request.resource.data.updatedAt == request.time
+        && (request.auth.uid != userId || (request.resource.data.status == 'active'
+             && 'controller' in request.resource.data.roles))
+        && !exists(/databases/$(db)/documents/messes/$(me().messId)/audit_logs/$(request.resource.data.lastAuditId))
+        && getAfter(/databases/$(db)/documents/messes/$(me().messId)/audit_logs/$(request.resource.data.lastAuditId)).data.targetId == userId;
+
+      // the creator of a mess becomes its active controller (once, in the same batch as the mess)
+      allow update: if signedIn() && request.auth.uid == userId && !('messId' in resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messId','status','roles','updatedAt'])
+        && request.resource.data.messId is string
+        && request.resource.data.status == 'active'
+        && request.resource.data.roles == ['student','controller']
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(db)/documents/messes/$(request.resource.data.messId)).data.ownerId == request.auth.uid;
+
+      // choose / join a mess once (messId is set only while empty)
+      allow update: if signedIn() && request.auth.uid == userId
+        && (!('messId' in resource.data) || resource.data.status == 'pending')
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messId','updatedAt'])
+        && request.resource.data.messId is string && request.resource.data.updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    match /messes/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.keys().hasOnly(['code','name','area','slots','startDay','defaultOn','people','ownerId','createdAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80
+        && request.resource.data.code is string && request.resource.data.code.size() <= 20
+        && request.resource.data.people is list && request.resource.data.people.size() <= 50
+        && request.resource.data.createdAt == request.time;
+      allow update: if signedIn() && resource.data.ownerId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['code'])
+        && request.resource.data.code is string && request.resource.data.code.size() <= 20;
+      allow delete: if false;
+    }
+
+    // ---------- meals ----------
+    // a closed month is read-only
+    function openMonth(ym) { return !exists(/databases/$(db)/documents/closings/$(string(ym))); }
+    function isMealManager() {
+      return isController() || hasRole('meal_manager') || (active()
+        && exists(/databases/$(db)/documents/delegates/$(request.auth.uid))
+        && get(/databases/$(db)/documents/delegates/$(request.auth.uid)).data.until > request.time);
+    }
+    function slotIds() { return ['breakfast','lunch','dinner','extra1','extra2']; }
+    function dayKeys() {
+      return ['01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16',
+              '17','18','19','20','21','22','23','24','25','26','27','28','29','30','31','xx'];
+    }
+    // Days still open for a meal type (Asia/Dhaka). Mirrors isOpen() in MealLogic.kt.
+    function openDays(ym, slot) {
+      let d = get(/databases/$(db)/documents/mess_config/deadlines).data[slot];
+      let t = request.time + duration.value(6, 'h') - duration.value(d.minute, 'm')
+              + duration.value(d.before, 'd');
+      let tym = t.year() * 100 + t.month();
+      return ym > tym ? dayKeys() : (ym == tym ? dayKeys()[t.day():32] : ['xx']);
+    }
+    function slotOk(slot, manager) {
+      let n = request.resource.data.get(slot, {});
+      let o = resource == null ? {} : resource.data.get(slot, {});
+      let changed = n.diff(o).affectedKeys();
+      return changed.size() == 0 || (
+        get(/databases/$(db)/documents/mess_config/meals).data[slot].enabled == true
+        && n.values().hasOnly([0,1,2,3,4,5,6,7,8,9,10])
+        && changed.hasOnly(dayKeys())
+        && (manager || changed.hasOnly(openDays(request.resource.data.ym, slot))));
+    }
+    function mealWrite(id) {
+      let d = request.resource.data;
+      let manager = isMealManager();
+      return active() && (d.uid == request.auth.uid || manager) && openMonth(d.ym)
+        && id == string(d.ym) + '_' + d.uid
+        && d.keys().hasOnly(['uid','ym','lastLogId','updatedBy','updatedAt',
+                             'breakfast','lunch','dinner','extra1','extra2'])
+        && d.updatedBy == request.auth.uid && d.updatedAt == request.time
+        && !exists(/databases/$(db)/documents/meal_logs/$(d.lastLogId))
+        && getAfter(/databases/$(db)/documents/meal_logs/$(d.lastLogId)).data.uid == d.uid
+        && slotOk('breakfast', manager) && slotOk('lunch', manager) && slotOk('dinner', manager)
+        && slotOk('extra1', manager) && slotOk('extra2', manager);
+    }
+    function stamped() {
+      return request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+    }
+
+    match /meals/{id} {
+      allow read: if active();
+      allow create: if mealWrite(id);
+      allow update: if mealWrite(id) && request.resource.data.uid == resource.data.uid
+        && request.resource.data.ym == resource.data.ym;
+      allow delete: if false;
+    }
+    match /meal_logs/{id} {
+      allow read: if active() && (resource.data.uid == request.auth.uid || isMealManager());
+      allow create: if active() && stamped()
+        && (request.resource.data.uid == request.auth.uid || isMealManager());
+      allow update, delete: if false;
+    }
+    match /meal_requests/{id} {
+      allow read: if active() && (resource.data.uid == request.auth.uid || isMealManager());
+      allow create: if active() && stamped() && openMonth(request.resource.data.ym)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.slot in slotIds()
+        && request.resource.data.day in dayKeys()
+        && request.resource.data.count in [0,1,2,3,4,5,6,7,8,9,10];
+      allow update: if isMealManager() && resource.data.status == 'pending' && openMonth(resource.data.ym)
+        && request.resource.data.status in ['approved','rejected']
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status','decidedBy','decidedAt'])
+        && request.resource.data.decidedBy == request.auth.uid;
+      allow delete: if false;
+    }
+    match /rice_ledger/{id} {
+      function original() {
+        return get(/databases/$(db)/documents/rice_ledger/$(request.resource.data.reversalOf)).data;
+      }
+      allow read: if active() && (resource.data.uid == request.auth.uid || isMealManager());
+      allow create: if isMealManager() && stamped() && openMonth(request.resource.data.ym)
+        && request.resource.data.amount is int
+        && ((request.resource.data.reversalOf == '' && request.resource.data.amount > 0)
+          || (id == 'rev_' + request.resource.data.reversalOf
+              && original().reversalOf == ''
+              && original().uid == request.resource.data.uid
+              && original().ym == request.resource.data.ym
+              && request.resource.data.amount == -original().amount));
+      allow update, delete: if false;
+    }
+    match /mess_config/meals {
+      allow read: if active();
+      allow create, update: if isController();
+    }
+    match /mess_config/deadlines {
+      allow read: if active();
+      allow create, update: if isController() || hasRole('meal_manager');
+    }
+    // app listens to the whole config collection
+    match /mess_config/{doc} {
+      allow read: if active();
+    }
+    match /delegates/{userId} {
+      allow read: if active() && (request.auth.uid == userId || isMealManager());
+      allow create, update: if (isController() || hasRole('meal_manager'))
+        && request.resource.data.grantedBy == request.auth.uid
+        && request.resource.data.until < request.time + duration.value(32, 'd');
+      allow delete: if isController() || hasRole('meal_manager');
+    }
+
+    // ---------- market and expenses ----------
+    function isMarketManager() { return isController() || hasRole('market_manager'); }
+    function marketCfg() { return get(/databases/$(db)/documents/mess_config/market).data; }
+    function expense(id) { return /databases/$(db)/documents/expenses/$(id); }
+    function newExpense() {
+      let d = request.resource.data;
+      let c = marketCfg();
+      return d.keys().hasOnly(['ym','day','category','items','total','payment','note','shopperId',
+               'shopperName','receiptId','status','replaces','createdBy','createdByName','createdAt'])
+        && d.ym is int && d.day is int && d.day >= 1 && d.day <= 31
+        && d.items is list && d.items.size() > 0 && d.items.size() <= 50
+        && d.total is int && d.total > 0
+        && d.category in c.categories.keys()
+        && d.payment in ['cash','digital']
+        && d.createdByName == me().name
+        && (c.receiptUrl == '' || d.total <= c.receiptLimit || d.receiptId != '');
+    }
+
+    match /expenses/{id} {
+      allow read: if active();
+      allow create: if active() && stamped() && newExpense() && openMonth(request.resource.data.ym)
+        && (isMarketManager() || (request.resource.data.category == 'bazar'
+              && request.resource.data.replaces == ''
+              && request.resource.data.shopperId == request.auth.uid
+              && exists(/databases/$(db)/documents/market_duties/$(string(request.resource.data.ym)
+                   + '_' + string(request.resource.data.day) + '_' + request.auth.uid))))
+        && ((request.resource.data.replaces == '' && request.resource.data.status ==
+                (!isController() && request.resource.data.total > marketCfg().approvalLimit
+                   ? 'pending' : 'approved'))
+          || (request.resource.data.replaces != ''
+              && get(expense(request.resource.data.replaces)).data.status == 'approved'
+              && ((!isController() && request.resource.data.status == 'pending')
+                || (isController() && request.resource.data.status == 'approved'
+                    && getAfter(expense(request.resource.data.replaces)).data.replacedBy == id))));
+      // amounts are never edited or deleted; the Controller only changes the state
+      allow update: if isController() && openMonth(resource.data.ym)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status','reason','decidedBy','decidedAt','replacedBy'])
+        && request.resource.data.decidedBy == request.auth.uid
+        && request.resource.data.decidedAt == request.time
+        && ((resource.data.status == 'pending' && request.resource.data.status == 'rejected')
+          || (resource.data.status == 'pending' && request.resource.data.status == 'approved'
+              && (resource.data.replaces == ''
+                || getAfter(expense(resource.data.replaces)).data.replacedBy == id))
+          || (resource.data.status == 'approved' && request.resource.data.status == 'void'
+              && request.resource.data.reason != '')
+          || (resource.data.status == 'approved' && request.resource.data.status == 'replaced'
+              && getAfter(expense(request.resource.data.replacedBy)).data.replaces == id
+              && getAfter(expense(request.resource.data.replacedBy)).data.status == 'approved'));
+      allow delete: if false;
+    }
+    match /market_duties/{id} {
+      allow read: if active();
+      allow create, update: if isMarketManager() && stamped() && openMonth(request.resource.data.ym)
+        && id == string(request.resource.data.ym) + '_' + string(request.resource.data.day)
+                 + '_' + request.resource.data.uid;
+      allow delete: if isMarketManager() && openMonth(resource.data.ym);
+    }
+    match /expense_objections/{id} {
+      allow read: if active();
+      allow create: if active() && stamped()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.name == me().name
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 500
+        && request.resource.data.reply == '';
+      allow update: if isMarketManager() && resource.data.reply == ''
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['reply','repliedBy','repliedByName'])
+        && request.resource.data.repliedBy == request.auth.uid
+        && request.resource.data.repliedByName == me().name;
+      allow delete: if false;
+    }
+    match /mess_config/market {
+      allow read: if active();
+      allow create, update: if isController();
+    }
+
+    // ---------- accounts and payments ----------
+    function isAnyManager() { return isMealManager() || isMarketManager(); }
+
+    match /month_configs/{ym} {
+      allow read: if active();
+      allow create, update: if isController()
+        && !exists(/databases/$(db)/documents/closings/$(ym))
+        && request.resource.data.updatedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && !exists(/databases/$(db)/documents/audit_logs/$(request.resource.data.lastAuditId))
+        && getAfter(/databases/$(db)/documents/audit_logs/$(request.resource.data.lastAuditId)).data.targetId == ym;
+      allow delete: if false;
+    }
+    match /opening_balances/{id} {
+      allow get: if active() && (id.matches('.*_' + request.auth.uid) || isAnyManager());
+      allow list: if isAnyManager();
+      allow create, update: if isController() && stamped() && request.resource.data.amount is int
+        && openMonth(request.resource.data.ym)
+        && id == string(request.resource.data.ym) + '_' + request.resource.data.uid;
+      allow delete: if false;
+    }
+    match /payments/{id} {
+      function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      allow read: if active() && (resource.data.uid == request.auth.uid || isAnyManager());
+      allow create: if active() && stamped() && openMonth(request.resource.data.ym)
+        && (request.resource.data.uid == request.auth.uid || isAnyManager())
+        && request.resource.data.ym is int
+        && request.resource.data.amount is int && request.resource.data.amount > 0
+        && request.resource.data.method in ['cash','digital']
+        && request.resource.data.createdByName == me().name
+        && request.resource.data.dispute == '' && request.resource.data.reply == ''
+        && (request.resource.data.status == 'pending'
+            || (isController() && request.resource.data.status == 'verified'));
+      // money fields never change
+      allow update: if (isController() && openMonth(resource.data.ym)
+          && changed().hasOnly(['status','reason','decidedBy','decidedAt'])
+          && request.resource.data.decidedBy == request.auth.uid
+          && ((resource.data.status == 'pending' && request.resource.data.status in ['verified','rejected'])
+            || (resource.data.status == 'verified' && request.resource.data.status == 'reversed'
+                && request.resource.data.reason != '')))
+        || (active() && resource.data.uid == request.auth.uid && resource.data.dispute == ''
+          && changed().hasOnly(['dispute']) && request.resource.data.dispute is string
+          && request.resource.data.dispute.size() <= 500)
+        || (isAnyManager() && resource.data.dispute != '' && resource.data.reply == ''
+          && changed().hasOnly(['reply','repliedByName'])
+          && request.resource.data.repliedByName == me().name);
+      allow delete: if false;
+    }
+
+    // ---------- month closing ----------
+    match /closings/{ym} {
+      allow read: if active();
+      allow create: if isController() && request.resource.data.closedBy == request.auth.uid
+        && request.resource.data.closedAt == request.time
+        && string(request.resource.data.ym) == ym;
+      allow update, delete: if false;
+    }
+    match /closing_members/{id} {
+      allow read: if active() && (resource.data.uid == request.auth.uid || isAnyManager());
+      // only inside the closing batch itself, never afterwards
+      allow create: if isController()
+        && !exists(/databases/$(db)/documents/closings/$(string(request.resource.data.ym)))
+        && existsAfter(/databases/$(db)/documents/closings/$(string(request.resource.data.ym)))
+        && id == string(request.resource.data.ym) + '_' + request.resource.data.uid;
+      allow update, delete: if false;
+    }
+    match /adjustments/{id} {
+      allow read: if active() && (resource.data.uid == request.auth.uid || isAnyManager());
+      allow create: if isController() && stamped() && openMonth(request.resource.data.ym)
+        && request.resource.data.amount is int && request.resource.data.amount != 0
+        && request.resource.data.reason != '';
+      allow update, delete: if false;
+    }
+    match /handover_accepts/{id} {
+      allow read: if active() && isAnyManager();
+      allow create: if isAnyManager() && stamped() && request.resource.data.uid == request.auth.uid
+        && id == string(request.resource.data.ym) + '_' + request.auth.uid;
+      allow delete: if false;
+    }
+
+    // push token: each user writes only their own; the server (admin) reads it
+    match /fcm_tokens/{uid} {
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['token','updatedAt'])
+        && request.resource.data.token is string && request.resource.data.token.size() < 500;
+      allow read, delete: if false;
+    }
+
+    match /audit_logs/{id} {
+      allow read: if isController();
+      allow create: if isController()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---------- per-mess data: messes/{mid}/... (same rules, scoped to the mess) ----------
+    match /messes/{mid} {
+    function active_t() {
+      return signedIn() && exists(userPath(request.auth.uid)) && me().status == 'active' && me().get('messId', '') == mid;
+    }
+    function hasRole_t(r) { return active_t() && r in me().roles; }
+    function isController_t() { return hasRole_t('controller'); }
+
+    // ---------- meals ----------
+    // a closed month is read-only
+    function openMonth_t(ym) { return !exists(/databases/$(db)/documents/messes/$(mid)/closings/$(string(ym))); }
+    function isMealManager_t() {
+      return isController_t() || hasRole_t('meal_manager') || (active_t()
+        && exists(/databases/$(db)/documents/messes/$(mid)/delegates/$(request.auth.uid))
+        && get(/databases/$(db)/documents/messes/$(mid)/delegates/$(request.auth.uid)).data.until > request.time);
+    }
+    function slotIds_t() { return ['breakfast','lunch','dinner','extra1','extra2']; }
+    function dayKeys_t() {
+      return ['01','02','03','04','05','06','07','08','09','10','11','12','13','14','15','16',
+              '17','18','19','20','21','22','23','24','25','26','27','28','29','30','31','xx'];
+    }
+    // Days still open for a meal type (Asia/Dhaka). Mirrors isOpen() in MealLogic.kt.
+    function openDays_t(ym, slot) {
+      let d = get(/databases/$(db)/documents/messes/$(mid)/mess_config/deadlines).data[slot];
+      let t = request.time + duration.value(6, 'h') - duration.value(d.minute, 'm')
+              + duration.value(d.before, 'd');
+      let tym = t.year() * 100 + t.month();
+      return ym > tym ? dayKeys_t() : (ym == tym ? dayKeys_t()[t.day():32] : ['xx']);
+    }
+    function slotOk_t(slot, manager) {
+      let n = request.resource.data.get(slot, {});
+      let o = resource == null ? {} : resource.data.get(slot, {});
+      let changed = n.diff(o).affectedKeys();
+      return changed.size() == 0 || (
+        get(/databases/$(db)/documents/messes/$(mid)/mess_config/meals).data[slot].enabled == true
+        && n.values().hasOnly([0,1,2,3,4,5,6,7,8,9,10])
+        && changed.hasOnly(dayKeys_t())
+        && (manager || changed.hasOnly(openDays_t(request.resource.data.ym, slot))));
+    }
+    function mealWrite_t(id) {
+      let d = request.resource.data;
+      let manager = isMealManager_t();
+      return active_t() && (d.uid == request.auth.uid || manager) && openMonth_t(d.ym)
+        && id == string(d.ym) + '_' + d.uid
+        && d.keys().hasOnly(['uid','ym','lastLogId','updatedBy','updatedAt',
+                             'breakfast','lunch','dinner','extra1','extra2'])
+        && d.updatedBy == request.auth.uid && d.updatedAt == request.time
+        && !exists(/databases/$(db)/documents/messes/$(mid)/meal_logs/$(d.lastLogId))
+        && getAfter(/databases/$(db)/documents/messes/$(mid)/meal_logs/$(d.lastLogId)).data.uid == d.uid
+        && slotOk_t('breakfast', manager) && slotOk_t('lunch', manager) && slotOk_t('dinner', manager)
+        && slotOk_t('extra1', manager) && slotOk_t('extra2', manager);
+    }
+    function stamped_t() {
+      return request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+    }
+
+    match /meals/{id} {
+      allow read: if active_t();
+      allow create: if mealWrite_t(id);
+      allow update: if mealWrite_t(id) && request.resource.data.uid == resource.data.uid
+        && request.resource.data.ym == resource.data.ym;
+      allow delete: if false;
+    }
+    match /meal_logs/{id} {
+      allow read: if active_t() && (resource.data.uid == request.auth.uid || isMealManager_t());
+      allow create: if active_t() && stamped_t()
+        && (request.resource.data.uid == request.auth.uid || isMealManager_t());
+      allow update, delete: if false;
+    }
+    match /meal_requests/{id} {
+      allow read: if active_t() && (resource.data.uid == request.auth.uid || isMealManager_t());
+      allow create: if active_t() && stamped_t() && openMonth_t(request.resource.data.ym)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.slot in slotIds_t()
+        && request.resource.data.day in dayKeys_t()
+        && request.resource.data.count in [0,1,2,3,4,5,6,7,8,9,10];
+      allow update: if isMealManager_t() && resource.data.status == 'pending' && openMonth_t(resource.data.ym)
+        && request.resource.data.status in ['approved','rejected']
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status','decidedBy','decidedAt'])
+        && request.resource.data.decidedBy == request.auth.uid;
+      allow delete: if false;
+    }
+    match /rice_ledger/{id} {
+      function original_t() {
+        return get(/databases/$(db)/documents/messes/$(mid)/rice_ledger/$(request.resource.data.reversalOf)).data;
+      }
+      allow read: if active_t() && (resource.data.uid == request.auth.uid || isMealManager_t());
+      allow create: if isMealManager_t() && stamped_t() && openMonth_t(request.resource.data.ym)
+        && request.resource.data.amount is int
+        && ((request.resource.data.reversalOf == '' && request.resource.data.amount > 0)
+          || (id == 'rev_' + request.resource.data.reversalOf
+              && original_t().reversalOf == ''
+              && original_t().uid == request.resource.data.uid
+              && original_t().ym == request.resource.data.ym
+              && request.resource.data.amount == -original_t().amount));
+      allow update, delete: if false;
+    }
+    match /mess_config/meals {
+      allow read: if active_t();
+      allow create, update: if isController_t();
+    }
+    match /mess_config/deadlines {
+      allow read: if active_t();
+      allow create, update: if isController_t() || hasRole_t('meal_manager');
+    }
+    // app listens to the whole config collection
+    match /mess_config/{doc} {
+      allow read: if active_t();
+    }
+    match /delegates/{userId} {
+      allow read: if active_t() && (request.auth.uid == userId || isMealManager_t());
+      allow create, update: if (isController_t() || hasRole_t('meal_manager'))
+        && request.resource.data.grantedBy == request.auth.uid
+        && request.resource.data.until < request.time + duration.value(32, 'd');
+      allow delete: if isController_t() || hasRole_t('meal_manager');
+    }
+
+    // ---------- market and expenses ----------
+    function isMarketManager_t() { return isController_t() || hasRole_t('market_manager'); }
+    function marketCfg_t() { return get(/databases/$(db)/documents/messes/$(mid)/mess_config/market).data; }
+    function expense_t(id) { return /databases/$(db)/documents/messes/$(mid)/expenses/$(id); }
+    function newExpense_t() {
+      let d = request.resource.data;
+      let c = marketCfg_t();
+      return d.keys().hasOnly(['ym','day','category','items','total','payment','note','shopperId',
+               'shopperName','receiptId','status','replaces','createdBy','createdByName','createdAt'])
+        && d.ym is int && d.day is int && d.day >= 1 && d.day <= 31
+        && d.items is list && d.items.size() > 0 && d.items.size() <= 50
+        && d.total is int && d.total > 0
+        && d.category in c.categories.keys()
+        && d.payment in ['cash','digital']
+        && d.createdByName == me().name
+        && (c.receiptUrl == '' || d.total <= c.receiptLimit || d.receiptId != '');
+    }
+
+    match /expenses/{id} {
+      allow read: if active_t();
+      allow create: if active_t() && stamped_t() && newExpense_t() && openMonth_t(request.resource.data.ym)
+        && (isMarketManager_t() || (request.resource.data.category == 'bazar'
+              && request.resource.data.replaces == ''
+              && request.resource.data.shopperId == request.auth.uid
+              && exists(/databases/$(db)/documents/messes/$(mid)/market_duties/$(string(request.resource.data.ym)
+                   + '_' + string(request.resource.data.day) + '_' + request.auth.uid))))
+        && ((request.resource.data.replaces == '' && request.resource.data.status ==
+                (!isController_t() && request.resource.data.total > marketCfg_t().approvalLimit
+                   ? 'pending' : 'approved'))
+          || (request.resource.data.replaces != ''
+              && get(expense_t(request.resource.data.replaces)).data.status == 'approved'
+              && ((!isController_t() && request.resource.data.status == 'pending')
+                || (isController_t() && request.resource.data.status == 'approved'
+                    && getAfter(expense_t(request.resource.data.replaces)).data.replacedBy == id))));
+      // amounts are never edited or deleted; the Controller only changes the state
+      allow update: if isController_t() && openMonth_t(resource.data.ym)
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status','reason','decidedBy','decidedAt','replacedBy'])
+        && request.resource.data.decidedBy == request.auth.uid
+        && request.resource.data.decidedAt == request.time
+        && ((resource.data.status == 'pending' && request.resource.data.status == 'rejected')
+          || (resource.data.status == 'pending' && request.resource.data.status == 'approved'
+              && (resource.data.replaces == ''
+                || getAfter(expense_t(resource.data.replaces)).data.replacedBy == id))
+          || (resource.data.status == 'approved' && request.resource.data.status == 'void'
+              && request.resource.data.reason != '')
+          || (resource.data.status == 'approved' && request.resource.data.status == 'replaced'
+              && getAfter(expense_t(request.resource.data.replacedBy)).data.replaces == id
+              && getAfter(expense_t(request.resource.data.replacedBy)).data.status == 'approved'));
+      allow delete: if false;
+    }
+    match /market_duties/{id} {
+      allow read: if active_t();
+      allow create, update: if isMarketManager_t() && stamped_t() && openMonth_t(request.resource.data.ym)
+        && id == string(request.resource.data.ym) + '_' + string(request.resource.data.day)
+                 + '_' + request.resource.data.uid;
+      allow delete: if isMarketManager_t() && openMonth_t(resource.data.ym);
+    }
+    match /expense_objections/{id} {
+      allow read: if active_t();
+      allow create: if active_t() && stamped_t()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.name == me().name
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 500
+        && request.resource.data.reply == '';
+      allow update: if isMarketManager_t() && resource.data.reply == ''
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['reply','repliedBy','repliedByName'])
+        && request.resource.data.repliedBy == request.auth.uid
+        && request.resource.data.repliedByName == me().name;
+      allow delete: if false;
+    }
+    match /mess_config/market {
+      allow read: if active_t();
+      allow create, update: if isController_t();
+    }
+
+    // ---------- accounts and payments ----------
+    function isAnyManager_t() { return isMealManager_t() || isMarketManager_t(); }
+
+    match /month_configs/{ym} {
+      allow read: if active_t();
+      allow create, update: if isController_t()
+        && !exists(/databases/$(db)/documents/messes/$(mid)/closings/$(ym))
+        && request.resource.data.updatedBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time
+        && !exists(/databases/$(db)/documents/messes/$(mid)/audit_logs/$(request.resource.data.lastAuditId))
+        && getAfter(/databases/$(db)/documents/messes/$(mid)/audit_logs/$(request.resource.data.lastAuditId)).data.targetId == ym;
+      allow delete: if false;
+    }
+    match /opening_balances/{id} {
+      allow get: if active_t() && (id.matches('.*_' + request.auth.uid) || isAnyManager_t());
+      allow list: if isAnyManager_t();
+      allow create, update: if isController_t() && stamped_t() && request.resource.data.amount is int
+        && openMonth_t(request.resource.data.ym)
+        && id == string(request.resource.data.ym) + '_' + request.resource.data.uid;
+      allow delete: if false;
+    }
+    match /payments/{id} {
+      function changed_t() { return request.resource.data.diff(resource.data).affectedKeys(); }
+      allow read: if active_t() && (resource.data.uid == request.auth.uid || isAnyManager_t());
+      allow create: if active_t() && stamped_t() && openMonth_t(request.resource.data.ym)
+        && (request.resource.data.uid == request.auth.uid || isAnyManager_t())
+        && request.resource.data.ym is int
+        && request.resource.data.amount is int && request.resource.data.amount > 0
+        && request.resource.data.method in ['cash','digital']
+        && request.resource.data.createdByName == me().name
+        && request.resource.data.dispute == '' && request.resource.data.reply == ''
+        && (request.resource.data.status == 'pending'
+            || (isController_t() && request.resource.data.status == 'verified'));
+      // money fields never change
+      allow update: if (isController_t() && openMonth_t(resource.data.ym)
+          && changed_t().hasOnly(['status','reason','decidedBy','decidedAt'])
+          && request.resource.data.decidedBy == request.auth.uid
+          && ((resource.data.status == 'pending' && request.resource.data.status in ['verified','rejected'])
+            || (resource.data.status == 'verified' && request.resource.data.status == 'reversed'
+                && request.resource.data.reason != '')))
+        || (active_t() && resource.data.uid == request.auth.uid && resource.data.dispute == ''
+          && changed_t().hasOnly(['dispute']) && request.resource.data.dispute is string
+          && request.resource.data.dispute.size() <= 500)
+        || (isAnyManager_t() && resource.data.dispute != '' && resource.data.reply == ''
+          && changed_t().hasOnly(['reply','repliedByName'])
+          && request.resource.data.repliedByName == me().name);
+      allow delete: if false;
+    }
+
+    // ---------- month closing ----------
+    match /closings/{ym} {
+      allow read: if active_t();
+      allow create: if isController_t() && request.resource.data.closedBy == request.auth.uid
+        && request.resource.data.closedAt == request.time
+        && string(request.resource.data.ym) == ym;
+      allow update, delete: if false;
+    }
+    match /closing_members/{id} {
+      allow read: if active_t() && (resource.data.uid == request.auth.uid || isAnyManager_t());
+      // only inside the closing batch itself, never afterwards
+      allow create: if isController_t()
+        && !exists(/databases/$(db)/documents/messes/$(mid)/closings/$(string(request.resource.data.ym)))
+        && existsAfter(/databases/$(db)/documents/messes/$(mid)/closings/$(string(request.resource.data.ym)))
+        && id == string(request.resource.data.ym) + '_' + request.resource.data.uid;
+      allow update, delete: if false;
+    }
+    match /adjustments/{id} {
+      allow read: if active_t() && (resource.data.uid == request.auth.uid || isAnyManager_t());
+      allow create: if isController_t() && stamped_t() && openMonth_t(request.resource.data.ym)
+        && request.resource.data.amount is int && request.resource.data.amount != 0
+        && request.resource.data.reason != '';
+      allow update, delete: if false;
+    }
+    match /handover_accepts/{id} {
+      allow read: if active_t() && isAnyManager_t();
+      allow create: if isAnyManager_t() && stamped_t() && request.resource.data.uid == request.auth.uid
+        && id == string(request.resource.data.ym) + '_' + request.auth.uid;
+      allow delete: if false;
+    }
+
+    match /audit_logs/{id} {
+      allow read: if isController_t();
+      allow create: if isController_t()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+    }
+  }
+}

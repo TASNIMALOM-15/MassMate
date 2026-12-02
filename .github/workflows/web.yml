@@ -1,0 +1,22 @@
+name: Deploy Web Panel
+on:
+  workflow_dispatch:
+  push:
+    paths: ['web/**', 'firebase.json']
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Deploy hosting
+        env:
+          SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          test -n "$SA" || { echo "::error::FIREBASE_SERVICE_ACCOUNT secret is missing"; exit 1; }
+          printf '%s' "$SA" > "$RUNNER_TEMP/sa.json"
+          export GOOGLE_APPLICATION_CREDENTIALS="$RUNNER_TEMP/sa.json"
+          PROJECT=$(node -p "require('$RUNNER_TEMP/sa.json').project_id")
+          npx --yes firebase-tools@13 deploy --only hosting --project "$PROJECT" --non-interactive
+          rm "$RUNNER_TEMP/sa.json"
